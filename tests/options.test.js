@@ -1874,6 +1874,27 @@ test("an imported tab search shortcut that another command holds shows the confl
   assert.equal(warning.textContent, "");
 });
 
+test("reopening Options after a Clear that a lens blocked still shows the kept browser shortcut", async () => {
+  const harness = createHarness({ storage: { tabSearchShortcut: null } });
+  harness.browser.commands.getAll = async () => [
+    { name: "search-tabs", shortcut: "Alt+Shift+P" },
+    { name: "activate-lens-1", shortcut: "MacCtrl+S" },
+  ];
+  await settle();
+
+  const warning = harness.document.getElementById("shortcut-binding-warning");
+  assert.equal(warning.hidden, false);
+  assert.match(warning.textContent, /still .*because "Activate lens 1" uses the default key/);
+});
+
+test("a cleared shortcut with the default browser binding shows no warning", async () => {
+  const harness = createHarness({ storage: { tabSearchShortcut: null } });
+  harness.browser.commands.getAll = async () => [{ name: "search-tabs", shortcut: "MacCtrl+S" }];
+  await settle();
+
+  assert.equal(harness.document.getElementById("shortcut-binding-warning").hidden, true);
+});
+
 test("a synced F13 shortcut the browser cannot take points to about:addons", async () => {
   const harness = createHarness({ storage: {} });
   await settle();

@@ -2836,6 +2836,37 @@ test("a late echo of an Options shortcut write does not undo a later Clear", asy
   assert.equal(harness.storageData.tabSearchShortcut, null);
 });
 
+test("a timely echo still counts as the background's own write when a slow queued Clear outlasts its expiry", async () => {
+  const harness = createHarness();
+  await settle();
+  const deliverEchoes = withheldCommandEchoes(harness);
+  await harness.request({ type: "tabsearch-shortcut-set", shortcut: { ctrl: true, alt: false, shift: true, meta: false, key: "k" } });
+  await settle();
+
+  let releaseClear;
+  const clearGate = new Promise((resolve) => { releaseClear = resolve; });
+  const realSet = harness.browser.storage.local.set;
+  harness.browser.storage.local.set = async (values) => {
+    if (values.tabSearchShortcut === null) await clearGate;
+    return realSet(values);
+  };
+  const cleared = harness.request({ type: "tabsearch-shortcut-set", shortcut: null });
+  await settle();
+  deliverEchoes(); // Firefox delivers the echo on time, while Clear holds the queue.
+  const contextDate = vm.runInContext("Date", harness.context);
+  const realNow = contextDate.now;
+  contextDate.now = () => realNow() + 60_000;
+  try {
+    releaseClear();
+    await cleared;
+    await settle();
+  } finally {
+    contextDate.now = realNow;
+  }
+
+  assert.equal(harness.storageData.tabSearchShortcut, null);
+});
+
 test("an Options shortcut whose storage write fails restores the previous browser binding", async () => {
   const harness = createHarness();
   await settle();

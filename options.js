@@ -2893,18 +2893,27 @@ function renderShortcut() {
 }
 
 // Import, Sync, or a refused command write can leave the browser binding
-// different from the in-page one; say so until the two agree again.
+// different from the in-page one; say so until the two agree again. A
+// disabled in-page shortcut pairs with the manifest default (Options Clear).
 function searchTabsBindingWarning() {
-  if (!state.tabSearchShortcut || !hasCommandsApi() || !hasOwn(state.commandShortcuts, "search-tabs")) return "";
-  const expected = shortcutToCommandFormat(state.tabSearchShortcut, IS_MAC, { extendedFunctionKeys: true });
+  if (!hasCommandsApi() || !hasOwn(state.commandShortcuts, "search-tabs")) return "";
+  const cleared = state.tabSearchShortcut === null;
+  const expected = cleared
+    ? shortcutToCommandFormat(DEFAULT_TAB_SEARCH_SHORTCUT, IS_MAC)
+    : shortcutToCommandFormat(state.tabSearchShortcut, IS_MAC, { extendedFunctionKeys: true });
   if (!expected) return "";
   const browserShortcut = state.commandShortcuts["search-tabs"];
   if (canonicalCommandShortcut(browserShortcut, IS_MAC) === canonicalCommandShortcut(expected, IS_MAC)) return "";
+  const shown = formatCommandShortcut(browserShortcut, IS_MAC);
   const duplicateCommand = findDuplicateCommand(expected, "search-tabs");
+  if (cleared) {
+    const reason = duplicateCommand ? ` because "${commandDisplayLabel(duplicateCommand)}" uses the default key` : "";
+    return `The browser shortcut is still ${shown}${reason}. Change it in about:addons.`;
+  }
   if (duplicateCommand) {
     return `Already used by "${commandDisplayLabel(duplicateCommand)}". The browser shortcut was not changed.`;
   }
-  return `The browser shortcut is ${formatCommandShortcut(browserShortcut, IS_MAC)}. Change it in about:addons to match.`;
+  return `The browser shortcut is ${shown}. Change it in about:addons to match.`;
 }
 
 function renderSearchTabsBindingWarning() {

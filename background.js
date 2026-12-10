@@ -6154,8 +6154,7 @@ async function setTabSearchShortcut(value) {
 
 // Mirrors an about:addons remap into the in-page trigger. An unbound command
 // ("") has no storage form: it leaves the in-page trigger as it is.
-async function persistRemappedSearchTabsCommand(from, format) {
-  if (consumeOwnSearchTabsCommandWrite(from, format)) return;
+async function persistRemappedSearchTabsCommand(format) {
   if (!format) return;
   const next = commandFormatToShortcut(format, IS_MAC);
   if (!next) return;
@@ -6168,7 +6167,10 @@ async function persistRemappedSearchTabsCommand(from, format) {
 if (browser.commands && browser.commands.onChanged) {
   browser.commands.onChanged.addListener(({ name, oldShortcut, newShortcut }) => {
     if (name !== "search-tabs") return;
-    enqueueSearchTabsShortcut(() => persistRemappedSearchTabsCommand(oldShortcut || "", newShortcut || ""))
+    // Match echoes at delivery: a long queued task must not age a timely echo
+    // past its expiry.
+    if (consumeOwnSearchTabsCommandWrite(oldShortcut || "", newShortcut || "")) return;
+    enqueueSearchTabsShortcut(() => persistRemappedSearchTabsCommand(newShortcut || ""))
       .catch((error) => console.error("search-tabs remap persist failed:", error));
   });
 }
