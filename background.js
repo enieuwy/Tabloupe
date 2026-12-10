@@ -3413,6 +3413,11 @@ browser.storage.onChanged.addListener((changes, areaName) => {
     }
   }
 
+  if (changes.tabSearchShortcut && browser.commands) {
+    syncSearchTabsCommand(normalizeTabSearchShortcut(changes.tabSearchShortcut.newValue))
+      .catch((error) => console.error("search-tabs command sync failed:", error));
+  }
+
   if (changes.lensSchedules) {
     syncScheduleAlarm().catch((error) => console.error("Schedule alarm sync error:", error));
   }
@@ -5934,6 +5939,108 @@ async function handleCommand(command) {
 if (browser.commands && browser.commands.onCommand) {
   browser.commands.onCommand.addListener((command) => {
     handleCommand(command).catch(console.error);
+  });
+}
+
+// One logical tab-search shortcut lives in two stores: storage.local
+// tabSearchShortcut (in-page trigger) and the search-tabs command (privileged
+// pages). Options writes both; every other writer (settings import, Sync pull,
+// about:addons remap) touches one, so reconcile the other here.
+const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent || "");
+const COMMAND_KEY_MAP = Object.freeze({
+  " ": "Space",
+  ",": "Comma",
+  ".": "Period",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  Home: "Home",
+  End: "End",
+  PageUp: "PageUp",
+  PageDown: "PageDown",
+  Insert: "Insert",
+  Delete: "Delete",
+});
+const COMMAND_TOKEN_KEYS = Object.freeze(Object.fromEntries(Object.entries(COMMAND_KEY_MAP).map(([key, token]) => [token, key])));
+
+// Mirrors options.js shortcutToCommandFormat.
+function shortcutToCommandFormat(combo, isMac) {
+  if (!combo || typeof combo.key !== "string" || combo.key.length === 0) return null;
+  const rawKey = combo.key;
+  const isFunctionKey = /^F([1-9]|1[0-2])$/.test(rawKey);
+  let mappedKey = null;
+  if (isFunctionKey) {
+    mappedKey = rawKey;
+  } else if (rawKey.length === 1 && /[a-z0-9]/i.test(rawKey)) {
+    mappedKey = rawKey.toUpperCase();
+  } else if (Object.hasOwn(COMMAND_KEY_MAP, rawKey)) {
+    mappedKey = COMMAND_KEY_MAP[rawKey];
+  }
+  if (mappedKey === null) return null;
+  const modifiers = [];
+  if (isMac) {
+    if (combo.meta) modifiers.push("Ctrl");
+    if (combo.ctrl) modifiers.push("MacCtrl");
+  } else if (combo.ctrl) {
+    modifiers.push("Ctrl");
+  }
+  if (combo.alt) modifiers.push("Alt");
+  const primaryCount = modifiers.length;
+  if (combo.shift) modifiers.push("Shift");
+  if (!isFunctionKey && primaryCount === 0) return null;
+  return [...modifiers, mappedKey].join("+");
+}
+
+// Inverse of shortcutToCommandFormat; null for shortcuts the in-page trigger
+// cannot represent.
+function commandFormatToShortcut(format, isMac) {
+  const tokens = format.split("+");
+  const rawKey = tokens.pop();
+  const combo = { ctrl: false, alt: false, shift: false, meta: false, key: "" };
+  for (const token of tokens) {
+    if (token === "Ctrl") combo[isMac ? "meta" : "ctrl"] = true;
+    else if (token === "MacCtrl") combo.ctrl = true;
+    else if (token === "Command") combo.meta = true;
+    else if (token === "Alt") combo.alt = true;
+    else if (token === "Shift") combo.shift = true;
+    else return null;
+  }
+  if (/^[A-Z0-9]$/.test(rawKey)) combo.key = rawKey.toLowerCase();
+  else if (/^F([1-9]|1[0-2])$/.test(rawKey)) combo.key = rawKey;
+  else if (Object.hasOwn(COMMAND_TOKEN_KEYS, rawKey)) combo.key = COMMAND_TOKEN_KEYS[rawKey];
+  else return null;
+  return combo;
+}
+
+async function syncSearchTabsCommand(shortcut) {
+  // null disables only the in-page trigger; Options owns the command reset.
+  const format = shortcut ? shortcutToCommandFormat(shortcut, IS_MAC) : null;
+  if (!format || typeof browser.commands.update !== "function") return;
+  const commands = await browser.commands.getAll();
+  const current = commands.find((command) => command.name === "search-tabs");
+  if (current && current.shortcut === format) return;
+  await browser.commands.update({ name: "search-tabs", shortcut: format });
+}
+
+async function persistRemappedSearchTabsCommand(format) {
+  const stored = await browser.storage.local.get("tabSearchShortcut");
+  const current = "tabSearchShortcut" in stored ? normalizeTabSearchShortcut(stored.tabSearchShortcut) : { ...DEFAULT_TAB_SEARCH_SHORTCUT };
+  if (!format) {
+    if (current !== null) await browser.storage.local.set({ tabSearchShortcut: null });
+    return;
+  }
+  // A disabled in-page trigger keeps the default command (Options resets it).
+  if (current === null && format === shortcutToCommandFormat(DEFAULT_TAB_SEARCH_SHORTCUT, IS_MAC)) return;
+  if (current !== null && shortcutToCommandFormat(current, IS_MAC) === format) return;
+  const next = commandFormatToShortcut(format, IS_MAC);
+  if (next) await browser.storage.local.set({ tabSearchShortcut: next });
+}
+
+if (browser.commands && browser.commands.onChanged) {
+  browser.commands.onChanged.addListener(({ name, newShortcut }) => {
+    if (name !== "search-tabs") return;
+    persistRemappedSearchTabsCommand(newShortcut).catch((error) => console.error("search-tabs remap persist failed:", error));
   });
 }
 

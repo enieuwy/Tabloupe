@@ -97,6 +97,9 @@ function createHarness({
   const tabCreations = [];
   const tabMessages = [];
   const commandListeners = [];
+  const commandChangedListeners = [];
+  const commandUpdates = [];
+  let searchTabsShortcut = "Ctrl+S";
   const tabCreatedListeners = [];
   const tabUpdatedListeners = [];
   const windowRemovedListeners = [];
@@ -503,6 +506,22 @@ function createHarness({
           commandListeners.push(listener);
         },
       },
+      onChanged: {
+        addListener(listener) {
+          commandChangedListeners.push(listener);
+        },
+      },
+      async getAll() {
+        return [{ name: "search-tabs", shortcut: searchTabsShortcut }];
+      },
+      async update({ name, shortcut }) {
+        commandUpdates.push({ name, shortcut });
+        const oldShortcut = searchTabsShortcut;
+        searchTabsShortcut = shortcut;
+        for (const listener of commandChangedListeners) {
+          Promise.resolve().then(() => listener({ name, oldShortcut, newShortcut: shortcut }));
+        }
+      },
     },
   };
 
@@ -615,6 +634,8 @@ function createHarness({
     tabUpdates,
     openedOptions,
     storageListeners,
+    commandChangedListeners,
+    commandUpdates,
     installedListeners,
     startupListeners,
     clickedListeners,
@@ -2663,6 +2684,42 @@ test("tabsearch-ai-preview needs at least two selected candidates", async () => 
   assert.equal(result.ok, false);
   assert.equal(result.error, "not_enough_tabs");
   assert.equal(harness.sentMessages.filter((frame) => frame.type === "groupTabs").length, 0);
+});
+
+test("an imported or synced tab search shortcut rebinds the search-tabs command", async () => {
+  const harness = createHarness();
+  await settle();
+
+  await harness.browser.storage.local.set({ tabSearchShortcut: { ctrl: true, alt: false, shift: true, meta: false, key: "k" } });
+  await settle();
+
+  assert.deepEqual(harness.commandUpdates, [{ name: "search-tabs", shortcut: "Ctrl+Shift+K" }]);
+  // The command echo matches storage, so storage is not rewritten.
+  assert.deepEqual(harness.storageData.tabSearchShortcut, { ctrl: true, alt: false, shift: true, meta: false, key: "k" });
+});
+
+test("remapping search-tabs in about:addons persists the in-page tab search shortcut", async () => {
+  const harness = createHarness();
+  await settle();
+
+  for (const listener of harness.commandChangedListeners) {
+    listener({ name: "search-tabs", oldShortcut: "Ctrl+S", newShortcut: "Alt+Shift+P" });
+  }
+  await settle();
+
+  assert.deepEqual(harness.storageData.tabSearchShortcut, { ctrl: false, alt: true, shift: true, meta: false, key: "p" });
+});
+
+test("resetting search-tabs to its default keeps a disabled in-page shortcut disabled", async () => {
+  const harness = createHarness({ storage: { tabSearchShortcut: null } });
+  await settle();
+
+  for (const listener of harness.commandChangedListeners) {
+    listener({ name: "search-tabs", oldShortcut: "Alt+P", newShortcut: "Ctrl+S" });
+  }
+  await settle();
+
+  assert.equal(harness.storageData.tabSearchShortcut, null);
 });
 
 test("search-tabs command relays open to the active tab", async () => {

@@ -3193,16 +3193,8 @@ function clearShortcutRow(commandName) {
   clearRowError(commandName);
   if (commandName === "search-tabs") {
     (async () => {
-      let commandCleared = true;
-      if (hasCommandsApi()) {
-        try {
-          await browser.commands.reset("search-tabs");
-          await refreshCommandShortcuts();
-        } catch (error) {
-          commandCleared = false;
-          console.error("search-tabs command reset failed:", error);
-        }
-      }
+      // Clear storage first: the background mirrors command changes into
+      // storage and skips the reset-to-default echo only once storage is null.
       try {
         await persistShortcut(null);
       } catch (error) {
@@ -3210,10 +3202,16 @@ function clearShortcutRow(commandName) {
         setShortcutStatus("Save failed. See extension console.", "error");
         return;
       }
-      if (!commandCleared) {
-        // Storage is clear but Firefox still holds the old command binding: say so
-        // instead of rendering a clean "disabled" state that is only half true.
-        setShortcutStatus("In-page shortcut disabled, but the browser shortcut could not be reset — clear it in about:addons.", "error");
+      if (hasCommandsApi()) {
+        try {
+          await browser.commands.reset("search-tabs");
+          await refreshCommandShortcuts();
+        } catch (error) {
+          console.error("search-tabs command reset failed:", error);
+          // Storage is clear but Firefox still holds the old command binding: say so
+          // instead of rendering a clean "disabled" state that is only half true.
+          setShortcutStatus("In-page shortcut disabled, but the browser shortcut could not be reset — clear it in about:addons.", "error");
+        }
       }
     })();
     return;
