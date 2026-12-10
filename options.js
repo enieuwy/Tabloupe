@@ -383,10 +383,12 @@ const COMMAND_KEY_MAP = Object.freeze({
 // the combo is not a valid command shortcut (Shift-only, unmapped key, etc.).
 // Modifier mapping: macOS meta(Command)->"Ctrl", ctrl->"MacCtrl"; elsewhere
 // ctrl->"Ctrl". alt->"Alt", shift->"Shift" on both. F-keys need no modifier.
-function shortcutToCommandFormat(combo, isMac) {
+// API writes accept F1-F12; about:addons also accepts F13-F19, which
+// extendedFunctionKeys allows for comparing against browser bindings.
+function shortcutToCommandFormat(combo, isMac, { extendedFunctionKeys = false } = {}) {
   if (!combo || typeof combo.key !== "string" || combo.key.length === 0) return null;
   const rawKey = combo.key;
-  const isFunctionKey = /^F([1-9]|1[0-2])$/.test(rawKey);
+  const isFunctionKey = (extendedFunctionKeys ? /^F([1-9]|1[0-9])$/ : /^F([1-9]|1[0-2])$/).test(rawKey);
   let mappedKey = null;
   if (isFunctionKey) {
     mappedKey = rawKey;
@@ -409,6 +411,18 @@ function shortcutToCommandFormat(combo, isMac) {
   if (combo.shift) modifiers.push("Shift");
   if (!isFunctionKey && primaryCount === 0) return null;
   return [...modifiers, mappedKey].join("+");
+}
+
+// Canonical commands-format string for comparisons: Firefox treats macOS
+// "Command" as "Ctrl" and ignores modifier order.
+const COMMAND_MODIFIER_ORDER = ["Ctrl", "MacCtrl", "Alt", "Shift"];
+function canonicalCommandShortcut(format, isMac) {
+  if (typeof format !== "string" || !format) return "";
+  const tokens = format.split("+");
+  const key = tokens.pop();
+  const modifiers = tokens.map((token) => (isMac && token === "Command" ? "Ctrl" : token));
+  modifiers.sort((a, b) => COMMAND_MODIFIER_ORDER.indexOf(a) - COMMAND_MODIFIER_ORDER.indexOf(b));
+  return [...modifiers, key].join("+");
 }
 
 // Commands-format tokens (post shortcutToCommandFormat) that commonly collide
@@ -470,7 +484,8 @@ function allCommandShortcutEntries() {
 
 function findDuplicateCommand(commandShortcut, excludeCommandName) {
   const match = allCommandShortcutEntries().find(
-    (entry) => entry.commandName !== excludeCommandName && entry.commandShortcut === commandShortcut,
+    (entry) => entry.commandName !== excludeCommandName &&
+      canonicalCommandShortcut(entry.commandShortcut, IS_MAC) === canonicalCommandShortcut(commandShortcut, IS_MAC),
   );
   return match ? match.commandName : null;
 }
@@ -2874,12 +2889,30 @@ function renderShortcut() {
   button.textContent = formatShortcut(state.tabSearchShortcut);
   const commandShortcut = state.tabSearchShortcut ? shortcutToCommandFormat(state.tabSearchShortcut, IS_MAC) : "";
   updateReservedHint(reservedHintEl("search-tabs"), commandShortcut || "");
-  // Import or Sync can deliver a combo a lens command already holds; the
-  // background then leaves the browser command unchanged.
-  const duplicateCommand = commandShortcut ? findDuplicateCommand(commandShortcut, "search-tabs") : null;
+  renderSearchTabsBindingWarning();
+}
+
+// Import, Sync, or a refused command write can leave the browser binding
+// different from the in-page one; say so until the two agree again.
+function searchTabsBindingWarning() {
+  if (!state.tabSearchShortcut || !hasCommandsApi() || !hasOwn(state.commandShortcuts, "search-tabs")) return "";
+  const expected = shortcutToCommandFormat(state.tabSearchShortcut, IS_MAC, { extendedFunctionKeys: true });
+  if (!expected) return "";
+  const browserShortcut = state.commandShortcuts["search-tabs"];
+  if (canonicalCommandShortcut(browserShortcut, IS_MAC) === canonicalCommandShortcut(expected, IS_MAC)) return "";
+  const duplicateCommand = findDuplicateCommand(expected, "search-tabs");
   if (duplicateCommand) {
-    setShortcutStatus(`Already used by "${commandDisplayLabel(duplicateCommand)}". The browser shortcut was not changed.`, "error");
+    return `Already used by "${commandDisplayLabel(duplicateCommand)}". The browser shortcut was not changed.`;
   }
+  return `The browser shortcut is ${formatCommandShortcut(browserShortcut, IS_MAC)}. Change it in about:addons to match.`;
+}
+
+function renderSearchTabsBindingWarning() {
+  const el = document.getElementById("shortcut-binding-warning");
+  if (!el) return;
+  const warning = searchTabsBindingWarning();
+  el.textContent = warning;
+  el.hidden = !warning;
 }
 
 function recorderButtonFor(commandName) {
@@ -3013,13 +3046,6 @@ function setShortcutStatus(message, kind = "") {
   status.className = kind;
 }
 
-async function persistShortcut(shortcut) {
-  await browser.storage.local.set({ tabSearchShortcut: shortcut });
-  state.tabSearchShortcut = shortcut;
-  renderShortcut();
-  setShortcutStatus(shortcut ? "Saved" : "Tab search shortcut disabled", "ok");
-}
-
 function hasCommandsApi() {
   return typeof browser !== "undefined" && !!browser.commands && typeof browser.commands.update === "function";
 }
@@ -3136,42 +3162,39 @@ function handleRecorderKeydown(event, commandName) {
   stopRecording();
   clearRowError(commandName);
   if (commandName === "search-tabs") {
-    applySearchTabsShortcut(combo, commandShortcut);
+    applySearchTabsShortcut(combo);
   } else {
     applyCommandShortcut(commandName, commandShortcut);
   }
 }
 
-async function applySearchTabsShortcut(combo, commandShortcut) {
-  // One logical preference lives in two stores (storage.local for the in-page
-  // trigger, browser.commands for chrome/new-tab pages). Sequence them and undo
-  // the committed side on failure so they can never disagree.
-  const previousCommand = state.commandShortcuts ? state.commandShortcuts["search-tabs"] : "";
-  if (hasCommandsApi()) {
-    try {
-      await updateCommandShortcut("search-tabs", commandShortcut);
-    } catch (error) {
-      console.error("search-tabs command update failed:", error);
-      showRowError("search-tabs", commandUpdateErrorText(error));
-      return;
-    }
-  }
+// One logical preference lives in two stores (storage.local for the in-page
+// trigger, browser.commands for chrome/new-tab pages). The background writes
+// both in one queue, so command events from these writes cannot race a later
+// Clear or be mistaken for about:addons remaps.
+async function saveTabSearchShortcut(shortcut) {
+  let response;
   try {
-    await persistShortcut(combo);
+    response = await browser.runtime.sendMessage({ type: "tabsearch-shortcut-set", shortcut });
   } catch (error) {
     console.error("Tab search shortcut save failed:", error);
-    if (hasCommandsApi()) {
-      try {
-        if (previousCommand) {
-          await browser.commands.update({ name: "search-tabs", shortcut: previousCommand });
-        } else {
-          await browser.commands.reset("search-tabs");
-        }
-        await refreshCommandShortcuts();
-      } catch (rollbackError) {
-        console.error("search-tabs command rollback failed:", rollbackError);
-      }
-    }
+    response = { ok: false, error: "storage" };
+  }
+  await refreshCommandShortcuts();
+  return response || { ok: false, error: "storage" };
+}
+
+async function applySearchTabsShortcut(combo) {
+  const response = await saveTabSearchShortcut(combo);
+  if (response.ok) {
+    state.tabSearchShortcut = combo;
+    renderShortcut();
+    setShortcutStatus("Saved", "ok");
+  } else if (response.error === "duplicate") {
+    showRowError("search-tabs", `Already used by "${commandDisplayLabel(response.command)}". Choose a different shortcut.`);
+  } else if (response.error === "command") {
+    showRowError("search-tabs", commandUpdateErrorText(response));
+  } else {
     setShortcutStatus("Save failed. See extension console.", "error");
   }
 }
@@ -3199,27 +3222,21 @@ function clearShortcutRow(commandName) {
   clearRowError(commandName);
   if (commandName === "search-tabs") {
     (async () => {
-      let commandCleared = true;
-      if (hasCommandsApi()) {
-        try {
-          await browser.commands.reset("search-tabs");
-          await refreshCommandShortcuts();
-        } catch (error) {
-          commandCleared = false;
-          console.error("search-tabs command reset failed:", error);
-        }
-      }
-      try {
-        await persistShortcut(null);
-      } catch (error) {
-        console.error("Tab search shortcut disable failed:", error);
+      const response = await saveTabSearchShortcut(null);
+      if (!response.ok) {
         setShortcutStatus("Save failed. See extension console.", "error");
         return;
       }
-      if (!commandCleared) {
+      state.tabSearchShortcut = null;
+      renderShortcut();
+      if (response.commandError === "duplicate") {
+        setShortcutStatus(`In-page shortcut disabled. The browser shortcut was not reset because "${commandDisplayLabel(response.command)}" uses its default key.`, "error");
+      } else if (response.commandError) {
         // Storage is clear but Firefox still holds the old command binding: say so
         // instead of rendering a clean "disabled" state that is only half true.
         setShortcutStatus("In-page shortcut disabled, but the browser shortcut could not be reset — clear it in about:addons.", "error");
+      } else {
+        setShortcutStatus("Tab search shortcut disabled", "ok");
       }
     })();
     return;
@@ -3998,6 +4015,14 @@ document.addEventListener("DOMContentLoaded", () => {
       applyStorageChange(changes);
     }
   });
+
+  // The background mirrors imported/synced shortcuts into commands after the
+  // storage change lands; re-read so the binding warning reflects them.
+  if (browser.commands && browser.commands.onChanged) {
+    browser.commands.onChanged.addListener(() => {
+      refreshCommandShortcuts();
+    });
+  }
 
   window.addEventListener("focus", () => {
     refreshFirefoxGroups().catch((error) => {

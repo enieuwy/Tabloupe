@@ -2798,6 +2798,108 @@ test("an imported tab search shortcut that a lens command holds leaves search-ta
   assert.deepEqual(harness.commandUpdates, []);
 });
 
+function withheldCommandEchoes(harness) {
+  const echoes = [];
+  let current = "Ctrl+S";
+  harness.browser.commands.getAll = async () => [{ name: "search-tabs", shortcut: current }];
+  harness.browser.commands.update = async ({ name, shortcut }) => {
+    harness.commandUpdates.push({ name, shortcut });
+    echoes.push({ name, oldShortcut: current, newShortcut: shortcut });
+    current = shortcut;
+  };
+  harness.browser.commands.reset = async (name) => {
+    harness.commandResets.push(name);
+    current = "Ctrl+S";
+  };
+  return () => {
+    for (const echo of echoes.splice(0)) {
+      for (const listener of harness.commandChangedListeners) listener(echo);
+    }
+  };
+}
+
+test("a late echo of an Options shortcut write does not undo a later Clear", async () => {
+  const harness = createHarness();
+  await settle();
+  const deliverEchoes = withheldCommandEchoes(harness);
+
+  const saved = await harness.request({ type: "tabsearch-shortcut-set", shortcut: { ctrl: true, alt: false, shift: true, meta: false, key: "k" } });
+  const cleared = await harness.request({ type: "tabsearch-shortcut-set", shortcut: null });
+  await settle();
+  deliverEchoes();
+  await settle();
+
+  assert.deepEqual(clone(saved), { ok: true });
+  assert.deepEqual(clone(cleared), { ok: true });
+  assert.deepEqual(harness.commandUpdates, [{ name: "search-tabs", shortcut: "Ctrl+Shift+K" }]);
+  assert.ok(harness.commandResets.includes("search-tabs"));
+  assert.equal(harness.storageData.tabSearchShortcut, null);
+});
+
+test("an Options shortcut whose storage write fails restores the previous browser binding", async () => {
+  const harness = createHarness();
+  await settle();
+  const realSet = harness.browser.storage.local.set;
+  harness.browser.storage.local.set = async (values) => {
+    if (Object.hasOwn(values, "tabSearchShortcut")) throw new Error("storage full");
+    return realSet(values);
+  };
+
+  const result = await harness.request({ type: "tabsearch-shortcut-set", shortcut: { ctrl: true, alt: false, shift: true, meta: false, key: "k" } });
+  await settle();
+
+  assert.deepEqual(clone(result), { ok: false, error: "storage" });
+  assert.deepEqual(harness.commandUpdates.map((update) => update.shortcut), ["Ctrl+Shift+K", "Ctrl+S"]);
+  assert.equal(Object.hasOwn(harness.storageData, "tabSearchShortcut"), false);
+});
+
+test("an Options Clear whose storage write fails leaves the browser binding alone", async () => {
+  const shortcut = { ctrl: true, alt: false, shift: true, meta: false, key: "k" };
+  const harness = createHarness({ storage: { tabSearchShortcut: shortcut } });
+  await settle();
+  harness.browser.storage.local.set = async () => { throw new Error("storage full"); };
+
+  const result = await harness.request({ type: "tabsearch-shortcut-set", shortcut: null });
+  await settle();
+
+  assert.deepEqual(clone(result), { ok: false, error: "storage" });
+  assert.deepEqual(harness.commandResets, []);
+  assert.deepEqual(harness.storageData.tabSearchShortcut, shortcut);
+});
+
+test("a cleared shortcut does not reset search-tabs onto a key a lens command holds", async () => {
+  const harness = createHarness({
+    storage: { tabSearchShortcut: { ctrl: true, alt: false, shift: true, meta: false, key: "k" } },
+    extraCommands: [{ name: "activate-lens-1", shortcut: "Ctrl+S" }],
+  });
+  await settle();
+
+  const result = await harness.request({ type: "tabsearch-shortcut-set", shortcut: null });
+  await settle();
+
+  assert.deepEqual(clone(result), { ok: true, commandError: "duplicate", command: "activate-lens-1" });
+  assert.deepEqual(harness.commandResets, []);
+  assert.equal(harness.storageData.tabSearchShortcut, null);
+});
+
+test("a genuine about:addons remap to a key the background once wrote still persists", async () => {
+  const harness = createHarness();
+  await settle();
+  const deliverEchoes = withheldCommandEchoes(harness);
+
+  await harness.browser.storage.local.set({ tabSearchShortcut: { ctrl: true, alt: false, shift: true, meta: false, key: "k" } });
+  await settle();
+  deliverEchoes();
+  await settle();
+  // The user then rebinds to Alt+P and later back to Ctrl+Shift+K from another starting key.
+  for (const listener of harness.commandChangedListeners) listener({ name: "search-tabs", oldShortcut: "Ctrl+Shift+K", newShortcut: "Alt+P" });
+  await settle();
+  for (const listener of harness.commandChangedListeners) listener({ name: "search-tabs", oldShortcut: "Alt+P", newShortcut: "Ctrl+Shift+K" });
+  await settle();
+
+  assert.deepEqual(harness.storageData.tabSearchShortcut, { ctrl: true, alt: false, shift: true, meta: false, key: "k" });
+});
+
 test("search-tabs command relays open to the active tab", async () => {
   const harness = createHarness({
     currentWindowId: 1,

@@ -122,6 +122,11 @@ function createHarness({ storage = {}, groups = [], grantPermission = true, plat
           storageData.lenses = [...(storageData.lenses || []), clone(lens)];
           return { ok: true, lens: clone(lens) };
         }
+        if (msg.type === "tabsearch-shortcut-set") {
+          // Stand-in for the background's queued write (covered in background.test.js).
+          await browser.storage.local.set({ tabSearchShortcut: clone(msg.shortcut) });
+          return { ok: true };
+        }
         if (msg.type === "lens-update") {
           storageData.lenses = (storageData.lenses || []).map((lens) => (
             lens.id === msg.lensId ? { ...lens, ...clone(msg.patch) } : lens
@@ -1775,43 +1780,54 @@ test("provider base URLs reject query strings and IPv6 loopback with an actionab
   assert.match(harness.window.validateProviderBaseURL("http://192.0.2.1:11434").error, /https/);
 });
 
-test("a failed Search tabs storage write rolls the command binding back (376b9246)", async () => {
+function stubShortcutSet(harness, response) {
+  const sendMessage = harness.browser.runtime.sendMessage;
+  harness.browser.runtime.sendMessage = async (message) => {
+    if (message.type === "tabsearch-shortcut-set") return response;
+    return sendMessage(message);
+  };
+}
+
+test("a failed Search tabs save reports the failure and keeps the old label (376b9246)", async () => {
   const harness = createHarness({ storage: {} });
   await settle();
+  stubShortcutSet(harness, { ok: false, error: "storage" });
 
-  const realSet = harness.browser.storage.local.set;
-  harness.browser.storage.local.set = async (values) => {
-    if (Object.prototype.hasOwnProperty.call(values, "tabSearchShortcut")) {
-      throw new Error("storage full");
-    }
-    return realSet(values);
-  };
-
-  await harness.window.applySearchTabsShortcut({ ctrl: true, alt: false, shift: true, meta: false, key: "k" }, "Ctrl+Shift+K");
+  await harness.window.applySearchTabsShortcut({ ctrl: true, alt: false, shift: true, meta: false, key: "k" });
   await settle();
 
   assert.equal(Object.prototype.hasOwnProperty.call(harness.storageData, "tabSearchShortcut"), false);
-  // The command was updated first, so it must be restored to its prior binding.
-  const lastUpdate = harness.commandUpdates[harness.commandUpdates.length - 1] || {};
-  assert.equal(lastUpdate.name, "search-tabs");
-  assert.equal(lastUpdate.shortcut, "Ctrl+S", "the command binding is reverted");
   assert.match(harness.document.getElementById("shortcut-status").textContent, /Save failed/);
+  assert.notEqual(harness.document.getElementById("shortcut-record").textContent, "Ctrl + Shift + K");
 });
 
 test("a failed commands.reset surfaces the partial clear (eb9668cf)", async () => {
   const harness = createHarness({ storage: { tabSearchShortcut: { ctrl: true, alt: false, shift: false, meta: false, key: "s" } } });
   await settle();
-
-  harness.browser.commands.reset = async () => { throw new Error("reset refused"); };
+  stubShortcutSet(harness, { ok: true, commandError: "command" });
 
   harness.window.clearShortcutRow("search-tabs");
   await settle();
 
-  assert.equal(harness.storageData.tabSearchShortcut, null, "the in-page trigger is disabled");
+  assert.equal(harness.document.getElementById("shortcut-record").textContent, "Disabled");
   assert.match(
     harness.document.getElementById("shortcut-status").textContent,
     /browser shortcut could not be reset/,
   );
+});
+
+test("a failed Clear save keeps the in-page shortcut", async () => {
+  const shortcut = { ctrl: true, alt: false, shift: false, meta: false, key: "s" };
+  const harness = createHarness({ storage: { tabSearchShortcut: shortcut } });
+  await settle();
+  stubShortcutSet(harness, { ok: false, error: "storage" });
+
+  harness.window.clearShortcutRow("search-tabs");
+  await settle();
+
+  assert.deepEqual({ ...harness.storageData.tabSearchShortcut }, shortcut);
+  assert.notEqual(harness.document.getElementById("shortcut-record").textContent, "Disabled");
+  assert.match(harness.document.getElementById("shortcut-status").textContent, /Save failed/);
 });
 
 test("recording a shortcut that duplicates another Tabloupe command is blocked", async () => {
@@ -1835,21 +1851,39 @@ test("recording a shortcut that duplicates another Tabloupe command is blocked",
   );
 });
 
-test("an imported tab search shortcut that another command holds shows the conflict", async () => {
+test("an imported tab search shortcut that another command holds shows the conflict until it ends", async () => {
   const harness = createHarness({ storage: {} });
   harness.browser.commands.getAll = async () => [
     { name: "search-tabs", shortcut: "Ctrl+S" },
-    { name: "show-all-groups", shortcut: "Ctrl+Shift+K" },
+    { name: "show-all-groups", shortcut: "Command+Shift+K" },
   ];
   await settle();
+  const warning = harness.document.getElementById("shortcut-binding-warning");
 
   await harness.browser.storage.local.set({ tabSearchShortcut: { ctrl: false, alt: false, shift: true, meta: true, key: "k" } });
   await settle();
 
-  assert.match(
-    harness.document.getElementById("shortcut-status").textContent,
-    /Already used by "Show all groups"\. The browser shortcut was not changed/,
-  );
+  assert.equal(warning.hidden, false);
+  assert.match(warning.textContent, /Already used by "Show all groups"\. The browser shortcut was not changed/);
+
+  // A later Sync update supplies a free shortcut that the browser already holds.
+  await harness.browser.storage.local.set({ tabSearchShortcut: { ctrl: false, alt: false, shift: false, meta: true, key: "s" } });
+  await settle();
+
+  assert.equal(warning.hidden, true);
+  assert.equal(warning.textContent, "");
+});
+
+test("a synced F13 shortcut the browser cannot take points to about:addons", async () => {
+  const harness = createHarness({ storage: {} });
+  await settle();
+
+  await harness.browser.storage.local.set({ tabSearchShortcut: { ctrl: false, alt: false, shift: false, meta: false, key: "F13" } });
+  await settle();
+
+  const warning = harness.document.getElementById("shortcut-binding-warning");
+  assert.equal(warning.hidden, false);
+  assert.match(warning.textContent, /about:addons/);
 });
 
 test("recording a lens shortcut that duplicates Search tabs is blocked and names it", async () => {

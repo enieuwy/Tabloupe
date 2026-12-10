@@ -3320,6 +3320,9 @@ browser.runtime.onMessage.addListener((message) => {
   if (message && message.type === "tabsearch-web-search") {
     return webSearchFromSearch(message.query);
   }
+  if (message && message.type === "tabsearch-shortcut-set") {
+    return enqueueSearchTabsShortcut(() => setTabSearchShortcut(message.shortcut));
+  }
   if (message && message.type === "tabsearch-open-url") {
     return openUrlFromSearch(message.url);
   }
@@ -6015,9 +6018,29 @@ function commandFormatToShortcut(format, isMac) {
   return combo;
 }
 
-// Serialize both directions, and remember the bindings this script wrote so
-// their delayed onChanged echoes are not mistaken for about:addons remaps.
+// Canonical commands-format string for comparisons: Firefox treats macOS
+// "Command" as "Ctrl" and ignores modifier order.
+const COMMAND_MODIFIER_ORDER = ["Ctrl", "MacCtrl", "Alt", "Shift"];
+function canonicalCommandShortcut(format, isMac) {
+  if (typeof format !== "string" || !format) return "";
+  const tokens = format.split("+");
+  const key = tokens.pop();
+  const modifiers = tokens.map((token) => (isMac && token === "Command" ? "Ctrl" : token));
+  modifiers.sort((a, b) => COMMAND_MODIFIER_ORDER.indexOf(a) - COMMAND_MODIFIER_ORDER.indexOf(b));
+  return [...modifiers, key].join("+");
+}
+
+function findCommandConflict(commands, format) {
+  const wanted = canonicalCommandShortcut(format, IS_MAC);
+  return commands.find((command) => command.name !== "search-tabs" && canonicalCommandShortcut(command.shortcut, IS_MAC) === wanted) || null;
+}
+
+// Every search-tabs write (Options, import, Sync, about:addons mirror) runs in
+// this queue. Transitions the queue wrote are remembered so their onChanged
+// echoes are not mistaken for about:addons remaps; records expire in case an
+// echo never arrives.
 let searchTabsShortcutQueue = Promise.resolve();
+const OWN_COMMAND_WRITE_TTL_MS = 5000;
 const ownSearchTabsCommandWrites = [];
 
 function enqueueSearchTabsShortcut(task) {
@@ -6025,43 +6048,114 @@ function enqueueSearchTabsShortcut(task) {
   return searchTabsShortcutQueue;
 }
 
-// Applies an imported or synced tabSearchShortcut to the search-tabs command.
-// null is the Options Clear state, which pairs with the manifest default
-// command; resetCommand emits no onChanged event.
-async function syncSearchTabsCommand(shortcut) {
-  if (shortcut === null) {
-    await browser.commands.reset("search-tabs");
-    return;
-  }
-  const format = shortcutToCommandFormat(shortcut, IS_MAC);
-  if (!format) return;
-  const commands = await browser.commands.getAll();
-  const current = commands.find((command) => command.name === "search-tabs");
-  if (current && current.shortcut === format) return;
-  const conflict = commands.find((command) => command.name !== "search-tabs" && command.shortcut === format);
-  if (conflict) {
-    // Firefox accepts duplicate bindings; keep the lens command and leave
-    // Options to show the conflict on the search-tabs row.
-    console.warn(`search-tabs shortcut ${format} is already used by ${conflict.name}; command not updated`);
-    return;
-  }
-  ownSearchTabsCommandWrites.push(format);
+async function writeSearchTabsCommand(from, to) {
+  const record = { from, to, expires: Date.now() + OWN_COMMAND_WRITE_TTL_MS };
+  ownSearchTabsCommandWrites.push(record);
   try {
-    await browser.commands.update({ name: "search-tabs", shortcut: format });
+    await browser.commands.update({ name: "search-tabs", shortcut: to });
   } catch (error) {
-    ownSearchTabsCommandWrites.splice(ownSearchTabsCommandWrites.indexOf(format), 1);
+    ownSearchTabsCommandWrites.splice(ownSearchTabsCommandWrites.indexOf(record), 1);
     throw error;
   }
 }
 
+function consumeOwnSearchTabsCommandWrite(from, to) {
+  const now = Date.now();
+  for (let i = ownSearchTabsCommandWrites.length - 1; i >= 0; i -= 1) {
+    if (ownSearchTabsCommandWrites[i].expires < now) ownSearchTabsCommandWrites.splice(i, 1);
+  }
+  const index = ownSearchTabsCommandWrites.findIndex((record) => record.from === from && record.to === to);
+  if (index === -1) return false;
+  ownSearchTabsCommandWrites.splice(index, 1);
+  return true;
+}
+
+// Puts search-tabs on the combo's binding. Returns { ok } or { ok:false, error,
+// command?, message? } plus the binding it replaced, for rollback.
+async function applySearchTabsCombo(shortcut) {
+  const format = shortcutToCommandFormat(shortcut, IS_MAC);
+  // F13-F19 (about:addons only) and other in-page-only combos stay in-page;
+  // Options reports the split.
+  if (!format) return { ok: true, previous: null };
+  const commands = await browser.commands.getAll();
+  const current = commands.find((command) => command.name === "search-tabs");
+  const previous = current ? current.shortcut || "" : "";
+  if (canonicalCommandShortcut(previous, IS_MAC) === canonicalCommandShortcut(format, IS_MAC)) return { ok: true, previous: null };
+  const conflict = findCommandConflict(commands, format);
+  if (conflict) {
+    // Firefox accepts duplicate bindings; keep the other command.
+    console.warn(`search-tabs shortcut ${format} is already used by ${conflict.name}; command not updated`);
+    return { ok: false, error: "duplicate", command: conflict.name };
+  }
+  try {
+    await writeSearchTabsCommand(previous, format);
+  } catch (error) {
+    return { ok: false, error: "command", message: error && error.message ? error.message : "" };
+  }
+  return { ok: true, previous, format };
+}
+
+// null is the Options Clear state, which pairs with the manifest default
+// command. resetCommand emits no onChanged event.
+async function resetSearchTabsCommand() {
+  const commands = await browser.commands.getAll();
+  const conflict = findCommandConflict(commands, shortcutToCommandFormat(DEFAULT_TAB_SEARCH_SHORTCUT, IS_MAC));
+  if (conflict) {
+    console.warn(`search-tabs default shortcut is used by ${conflict.name}; command not reset`);
+    return { ok: false, error: "duplicate", command: conflict.name };
+  }
+  try {
+    await browser.commands.reset("search-tabs");
+  } catch (error) {
+    return { ok: false, error: "command", message: error && error.message ? error.message : "" };
+  }
+  return { ok: true };
+}
+
+// Applies an imported or synced tabSearchShortcut to the search-tabs command.
+async function syncSearchTabsCommand(shortcut) {
+  if (shortcut === null) await resetSearchTabsCommand();
+  else await applySearchTabsCombo(shortcut);
+}
+
+// Options' Search tabs recorder and Clear. The in-page binding is the one
+// users see first, so a failed storage write leaves both stores unchanged.
+async function setTabSearchShortcut(value) {
+  const shortcut = normalizeTabSearchShortcut(value);
+  const hasCommands = Boolean(browser.commands && typeof browser.commands.update === "function");
+  if (shortcut === null) {
+    try {
+      await browser.storage.local.set({ tabSearchShortcut: null });
+    } catch (error) {
+      console.error("Tab search shortcut disable failed:", error);
+      return { ok: false, error: "storage" };
+    }
+    if (!hasCommands) return { ok: true };
+    const reset = await resetSearchTabsCommand();
+    return reset.ok ? { ok: true } : { ok: true, commandError: reset.error, command: reset.command };
+  }
+  const applied = hasCommands ? await applySearchTabsCombo(shortcut) : { ok: true, previous: null };
+  if (!applied.ok) return applied;
+  try {
+    await browser.storage.local.set({ tabSearchShortcut: shortcut });
+  } catch (error) {
+    console.error("Tab search shortcut save failed:", error);
+    if (applied.previous !== null) {
+      try {
+        await writeSearchTabsCommand(applied.format, applied.previous);
+      } catch (rollbackError) {
+        console.error("search-tabs command rollback failed:", rollbackError);
+      }
+    }
+    return { ok: false, error: "storage" };
+  }
+  return { ok: true };
+}
+
 // Mirrors an about:addons remap into the in-page trigger. An unbound command
 // ("") has no storage form: it leaves the in-page trigger as it is.
-async function persistRemappedSearchTabsCommand(format) {
-  const own = ownSearchTabsCommandWrites.indexOf(format);
-  if (own !== -1) {
-    ownSearchTabsCommandWrites.splice(own, 1);
-    return;
-  }
+async function persistRemappedSearchTabsCommand(from, format) {
+  if (consumeOwnSearchTabsCommandWrite(from, format)) return;
   if (!format) return;
   const next = commandFormatToShortcut(format, IS_MAC);
   if (!next) return;
@@ -6072,9 +6166,9 @@ async function persistRemappedSearchTabsCommand(format) {
 }
 
 if (browser.commands && browser.commands.onChanged) {
-  browser.commands.onChanged.addListener(({ name, newShortcut }) => {
+  browser.commands.onChanged.addListener(({ name, oldShortcut, newShortcut }) => {
     if (name !== "search-tabs") return;
-    enqueueSearchTabsShortcut(() => persistRemappedSearchTabsCommand(newShortcut))
+    enqueueSearchTabsShortcut(() => persistRemappedSearchTabsCommand(oldShortcut || "", newShortcut || ""))
       .catch((error) => console.error("search-tabs remap persist failed:", error));
   });
 }
