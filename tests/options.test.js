@@ -1835,6 +1835,23 @@ test("recording a shortcut that duplicates another Tabloupe command is blocked",
   );
 });
 
+test("an imported tab search shortcut that another command holds shows the conflict", async () => {
+  const harness = createHarness({ storage: {} });
+  harness.browser.commands.getAll = async () => [
+    { name: "search-tabs", shortcut: "Ctrl+S" },
+    { name: "show-all-groups", shortcut: "Ctrl+Shift+K" },
+  ];
+  await settle();
+
+  await harness.browser.storage.local.set({ tabSearchShortcut: { ctrl: false, alt: false, shift: true, meta: true, key: "k" } });
+  await settle();
+
+  assert.match(
+    harness.document.getElementById("shortcut-status").textContent,
+    /Already used by "Show all groups"\. The browser shortcut was not changed/,
+  );
+});
+
 test("recording a lens shortcut that duplicates Search tabs is blocked and names it", async () => {
   const harness = createHarness({
     storage: {

@@ -2874,6 +2874,12 @@ function renderShortcut() {
   button.textContent = formatShortcut(state.tabSearchShortcut);
   const commandShortcut = state.tabSearchShortcut ? shortcutToCommandFormat(state.tabSearchShortcut, IS_MAC) : "";
   updateReservedHint(reservedHintEl("search-tabs"), commandShortcut || "");
+  // Import or Sync can deliver a combo a lens command already holds; the
+  // background then leaves the browser command unchanged.
+  const duplicateCommand = commandShortcut ? findDuplicateCommand(commandShortcut, "search-tabs") : null;
+  if (duplicateCommand) {
+    setShortcutStatus(`Already used by "${commandDisplayLabel(duplicateCommand)}". The browser shortcut was not changed.`, "error");
+  }
 }
 
 function recorderButtonFor(commandName) {
@@ -3193,8 +3199,16 @@ function clearShortcutRow(commandName) {
   clearRowError(commandName);
   if (commandName === "search-tabs") {
     (async () => {
-      // Clear storage first: the background mirrors command changes into
-      // storage and skips the reset-to-default echo only once storage is null.
+      let commandCleared = true;
+      if (hasCommandsApi()) {
+        try {
+          await browser.commands.reset("search-tabs");
+          await refreshCommandShortcuts();
+        } catch (error) {
+          commandCleared = false;
+          console.error("search-tabs command reset failed:", error);
+        }
+      }
       try {
         await persistShortcut(null);
       } catch (error) {
@@ -3202,16 +3216,10 @@ function clearShortcutRow(commandName) {
         setShortcutStatus("Save failed. See extension console.", "error");
         return;
       }
-      if (hasCommandsApi()) {
-        try {
-          await browser.commands.reset("search-tabs");
-          await refreshCommandShortcuts();
-        } catch (error) {
-          console.error("search-tabs command reset failed:", error);
-          // Storage is clear but Firefox still holds the old command binding: say so
-          // instead of rendering a clean "disabled" state that is only half true.
-          setShortcutStatus("In-page shortcut disabled, but the browser shortcut could not be reset — clear it in about:addons.", "error");
-        }
+      if (!commandCleared) {
+        // Storage is clear but Firefox still holds the old command binding: say so
+        // instead of rendering a clean "disabled" state that is only half true.
+        setShortcutStatus("In-page shortcut disabled, but the browser shortcut could not be reset — clear it in about:addons.", "error");
       }
     })();
     return;
